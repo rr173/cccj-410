@@ -1,11 +1,15 @@
-# 小型公园灌溉试验 · 估算、结算与检修隔离服务
+# 小型公园灌溉试验 · 估算、结算、检修隔离与模拟配水班次
 
-只用**模拟水表**和**模拟管网/阀门**。服务分两部分：
+只用**模拟水表**和**模拟管网/阀门**。服务分三部分：
 
 1. 估算与结算：管理员给出分区上限、整数读数和每条记录覆盖的地块列表，
    公开每块地在所有合法赋值中的最小/最大用水量，并按账单组完成结算与更正。
 2. 检修隔离：登记带阀门的有向管网和若干套可能阀位，在不确定真实阀位的前提下，
    生成带读位分支的逐步切换方案，供水不中断地隔离检修节点并签发检修许可。
+3. 模拟配水班次：沿用已登记站点的管网拓扑开班，登记最多 16 个连续整数时段的
+   逐时段水源/管路容量与最多 2 座蓄水池；提前受理最多 40 笔浇灌预约，
+   逐班生成可执行、且为剩余预约留好后续安排的配水单，操作员领取、撤回、
+   按编号确认执行；确认才记实际交付与池存并推进时段，全程落盘可重启续办。
 
 运行环境：**Python 3.11，仅标准库**（自带二阶段单纯形求解器、LP 分支定界、
 Dinic 最大流与信念态搜索，没有第三方依赖）。
@@ -13,13 +17,15 @@ Dinic 最大流与信念态搜索，没有第三方依赖）。
 ## 快速开始
 
 ```bash
-# 同时启动付款端模拟器（:8091）和服务（:8090），检修状态落盘到 data/maintenance.json
-python3 -m irrigation.app --maintenance-state data/maintenance.json
+# 同时启动付款端模拟器（:8091）和服务（:8090），检修与配水状态分别落盘
+python3 -m irrigation.app --maintenance-state data/maintenance.json \
+    --dispatch-state data/dispatch.json
 
 # 或分开运行：服务通过 HTTP 网关访问模拟付款端
 python3 -m irrigation.app --sim-only
 python3 -m irrigation.app --service-only --payment-url http://127.0.0.1:8091 \
-    --maintenance-state data/maintenance.json
+    --maintenance-state data/maintenance.json \
+    --dispatch-state data/dispatch.json
 
 # 结算演示（甲+乙=4，乙+丙=4，三块上限均为 4）
 python3 scripts/demo.py
@@ -27,7 +33,11 @@ python3 scripts/demo.py
 # 检修隔离演示（读位分支、预算拒绝、需求受理、重启续办、许可交还）
 python3 scripts/demo_maintenance.py
 
-# 测试（65 个：原结算 31 个 + 检修服务 30 个 + 检修 HTTP 4 个）
+# 配水班次端到端验证（受理、班单四清单、接单/取消守卫、撤回、幂等回执、重启）
+python3 scripts/demo_dispatch.py
+
+# 测试（85 个：结算 31 （服务 27 + HTTP 4） + 检修 35 （服务 31 + HTTP 4）
+#         + 配水 19 （服务 15 + HTTP 4））
 python3 -m unittest discover -s tests -v
 ```
 
@@ -227,6 +237,181 @@ curl -s -X POST http://127.0.0.1:8090/networks/park-demo/permit/return
 完整脚本版（自动跟随读位分支、覆盖失败受理/需求变更/重启续办）：
 `python3 scripts/demo_maintenance.py`。
 
+## 模拟配水班次服务（多时段整数配水）
+
+把已登记站点（`POST /networks` 注册的任意管网）的拓扑直接拿来开班：
+节点、水源、有向管路的 id 与端点沿用该站点登记，阀门/可能阀位不参与配水
+计算——某时段某段管路不可用，只需在开班登记里把该段该时段容量写成 0。
+
+### 数据模型与规模上限
+
+| 概念 | 含义 |
+| --- | --- |
+| 班次会话 session | 一次开班，绑定一个已登记站点 `network_id`；最多 **16** 个连续整数时段（标签如 `[1,2,3,4]`，也可用 `period_count`+`start_period`） |
+| 时段容量 | 开班时为**每个时段**登记每个水源的供给上限 `source_caps` 与每段管路的可用容量 `pipe_caps`；均为非负整数，管路容量允许 **0**；容量以开班登记为准，之后不可改 |
+| 蓄水池 reservoir | 至多 **2** 座，放在已登记节点上（节点不得重复）；登记池容 `capacity` 与开班存水 `initial`（`0 ≤ initial ≤ capacity`） |
+| 预约 reservation | 至多 **40** 笔；指定收水节点 `node`、首末可收水时段 `first_period`/`last_period`（均含，且落在开班时段内）、正整数总量 `total`；可在窗口内分多次交付 |
+| 班单 sheet | 操作员领取的下一班（当前未执行时段）配水单，编号 `sheet-NNNN`；固定列出逐水源取水量、逐管路输水量、逐预约交付量、各池期末存水 |
+| 回执 receipt | 班单确认执行后生成，编号沿用班单 id；记录当班全部数额、逐条交付记录、期末池存与推进后的时段游标 |
+
+供给、流量、交付与存水全部是**非负整数**（布尔值不计为整数）。
+管网规模沿用检修侧上限：最多 24 节点、48 段管路、水源/管路均须在每班每时段
+给出容量。
+
+### 核心判定：时间扩展整数流
+
+把每个时段复制成一层 `(节点, 时段)`：
+
+* 水源供给是 `地面 → (水源节点, 时段)` 的容量边（容量=该时段供给上限）；
+* 管路是同层 `(from, 时段) → (to, 时段)` 的容量边（容量=该时段管容）；
+* 蓄水池的期末存水是 `(池节点, 时段) → (池节点, 下一时段)` 的跨层边
+  （容量=池容）；首班开班存水是 `地面 → (池节点, 第 0 层)` 的**固定流量**；
+  最后一班允许留水，用一条到地面的可选容量边表示；
+* 每笔预约按其窗口连 `(收水节点, 时段) → 预约汇集点`，再由汇集点到地面的
+  **固定总量边**保证恰好坏给足。
+
+固定流量/固定总量用标准的**下界环流变换**（下界=上界）加超源/超汇，
+仍由自带的 Dinic 最大流求解；整数容量保证整解。每次取出的分配还会用原始
+规则（容量、窗口、逐节点水量守恒、池存上下界、预约合计）**逐条复核**后
+才生成班单——与结算求解器“候选解必须复核”的做法一致。
+
+### 工作流规则（服务强制执行）
+
+1. **预约先过整体可行性**：新预约只有在“从当前时段起的剩余各班，连同所有
+   有效（未取消、未给足）预约”能被同一份整数流同时履行时才确认，否则
+   `409 reservation_infeasible`，不留任何记录。
+2. **在手班单改变接单口径**：领取班单后该班数额固定、尚未实际入账；此时
+   受理新预约，会把在手班单的本班交付视为承诺、并以其**期末存水**作为
+   下一班的初始池存，再校验后续时段（含下一班）能否覆盖全部剩余义务。
+   新预约不能挤进已固定的本班单。
+3. **一班一张有效班单**：同一当前时段已有 `held` 班单时，再领取返回
+   `409 sheet_already_held`（给出班单 id）。班单数额领取后不变；之后仍可
+   接单或取消预约。
+4. **取消与班单互斥**：取消一笔预约的未交付部分时，若在手班单计划向该
+   预约送水（`deliveries[rid] > 0`），返回 `409 withdraw_sheet_required`
+   并附 `sheet_id`/`planned_delivery`；必须先撤回班单。班单未确认前
+   没有任何实际交付，撤回后再取消，已交付记录（若有历史回执）仍可查。
+5. **撤回与确认**：`withdraw` 只对未执行班单有效；撤回后的编号再确认返回
+   `409 sheet_withdrawn`，不能执行。`confirm` 是唯一记账点：追加逐笔交付
+   记录、增加预约已交付量（给足则 `fulfilled`）、把各池存水更新为班单
+   期末值、时段游标 +1，并生成/保存回执。
+6. **幂等回执**：对同一张已执行班单重复 `confirm`，返回该单**原回执**
+   （`idempotent: true`），绝不再次推进时段；已执行编号不能撤回。
+7. **结束语义**：最后一班确认后会话 `completed`，池中允许留有未用完的水；
+   此后不能再领取/接单。正常规划下所有未取消预约都已给足。
+8. **并发与持久化**：每个会话服务一把 `RLock`，所有“校验+求解+变更+落盘”
+   在同一临界区内完成，HTTP 并发请求按某一串行顺序生效；被拒绝的操作
+   不改状态、不写文件。每次变更后原子写 `--dispatch-state` 指定的 JSON
+   （临时文件 + `os.replace`）；重启后会话、在手班单、全部回执与编号完整
+   恢复，可用原班单编号查询历史回执，并继续领取/执行/撤回。
+
+### 配水 HTTP API（默认 `127.0.0.1:8090`）
+
+主前缀 `/sessions`；`/shifts`、`/dispatch`、`/dispatch-sessions` 是等价
+别名前缀。也可以在站点下开班：`POST /networks/<nid>/dispatch-sessions`
+（自动绑定该站点），`GET /networks/<nid>/dispatch-sessions` 列出该站点的
+会话。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/sessions` | 开班：`{id, network_id, periods` 或 `period_count`, `source_caps`, `pipe_caps`, `reservoirs}` |
+| GET | `/sessions` | 列出全部会话摘要（可按 `?network_id=` 过滤；亦可用 `/networks/<nid>/dispatch-sessions`） |
+| GET | `/sessions/<sid>` | 完整状态：登记容量、当前时段、各池当前存水、预约进度与交付流水、在手班单、全部班单与回执 |
+| POST | `/sessions/<sid>/reservations` | 确认一笔预约（整体可行性通过才 201） |
+| GET | `/sessions/<sid>/reservations/<rid>` | 单笔预约交付进度与逐条交付记录 |
+| POST | `/sessions/<sid>/reservations/<rid>/cancel` | 取消该预约全部未交付部分（会冲撞上手表单时 409） |
+| POST | `/sessions/<sid>/sheets/claim` | 领取下一班班单（201；响应同时在顶层和 `sheet` 字段给出班单） |
+| GET | `/sessions/<sid>/sheets/held` | 当前在手班单（无则 `held_sheet: null`） |
+| GET | `/sessions/<sid>/sheets/<sheet_id>` | 查询任意班单（含状态与回执） |
+| POST | `/sessions/<sid>/sheets/<sheet_id>/confirm` | 按编号确认执行；重复提交返回原回执 |
+| POST | `/sessions/<sid>/sheets/<sheet_id>/withdraw` | 撤回尚未执行的班单（重复撤回幂等） |
+| GET | `/sessions/<sid>/receipts` | 全部已执行回执 |
+| GET | `/sessions/<sid>/receipts/<sheet_id>` | 用原班单编号查历史执行回执（未执行/已撤回为 404） |
+
+错误响应沿用 `{"error": {"code", "message", "details"?}}`，常见代码：
+`unknown_network`(404)、`session_exists`(409)、`bad_periods`/`period_limit`、
+`missing_capacity`/`bad_capacity`、`reservoir_limit`/`bad_reservoir`、
+`reservation_limit`(409)、`bad_window`/`bad_total`、
+`reservation_infeasible`(409)、`session_completed`(409)、
+`sheet_already_held`(409)、`withdraw_sheet_required`(409)、
+`sheet_withdrawn`(409)、`sheet_executed`(409)、`nothing_to_cancel`(409)、
+`sheet_not_found`/`reservation_not_found`/`session_not_found`/
+`receipt_not_found`(404)。
+
+### 本地调用示例（curl）
+
+先启动服务（配水状态写入 `data/dispatch.json`，重启后可续办）：
+
+```bash
+python3 -m irrigation.app \
+    --maintenance-state data/maintenance.json \
+    --dispatch-state data/dispatch.json
+```
+
+第 0 步先登记一个被配水班次沿用的站点（也可直接复用检修小节的 `park-demo`）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8090/networks -H 'Content-Type: application/json' -d '{
+  "id": "park",
+  "nodes": ["S", "X", "D"],
+  "sources": [{"id": "S", "supply": 10}],
+  "demands": [],
+  "pipes": [
+    {"id": "p0", "from": "S", "to": "X", "capacity": 10},
+    {"id": "p1", "from": "X", "to": "D", "capacity": 5}],
+  "valves": [],
+  "configurations": [{"id": "c1", "positions": {}}]}'
+```
+
+然后开班（3 个时段；p1(X→D) 每时段容量 5；X 池容 20、开班存水 4）：
+
+```bash
+# 1) 开班
+curl -s -X POST http://127.0.0.1:8090/sessions -H 'Content-Type: application/json' -d '{
+  "id": "shift-1", "network_id": "park", "periods": [1, 2, 3],
+  "source_caps": {"1": {"S": 10}, "2": {"S": 10}, "3": {"S": 10}},
+  "pipe_caps": {
+    "1": {"p0": 10, "p1": 5},
+    "2": {"p0": 10, "p1": 5},
+    "3": {"p0": 10, "p1": 5}},
+  "reservoirs": [{"node": "X", "capacity": 20, "initial": 4}]}'
+
+# 2) 预约：D 节点，时段 1..3 内共 12（p1 每时段 5，三时段最多 15）
+curl -s -X POST http://127.0.0.1:8090/sessions/shift-1/reservations \
+  -H 'Content-Type: application/json' \
+  -d '{"id": "R1", "node": "D", "first_period": 1, "last_period": 3, "total": 12}'
+
+# 3) 领取当前班单：返回 intakes / flows / deliveries / end_storage
+curl -s -X POST http://127.0.0.1:8090/sessions/shift-1/sheets/claim
+
+# 4) 若班单 sheet-0001 给 R1 送了水，直接取消会被拒绝：
+#    409 withdraw_sheet_required {"sheet_id":"sheet-0001","planned_delivery":...}
+curl -s -X POST http://127.0.0.1:8090/sessions/shift-1/reservations/R1/cancel
+
+# 5) 撤回班单 -> 取消预约（或保留预约后重新领取）
+curl -s -X POST http://127.0.0.1:8090/sessions/shift-1/sheets/sheet-0001/withdraw
+curl -s -X POST http://127.0.0.1:8090/sessions/shift-1/reservations/R1/cancel
+
+# 6) 重新领取并按编号确认；重复确认返回同一张原回执
+curl -s -X POST http://127.0.0.1:8090/sessions/shift-1/sheets/claim
+curl -s -X POST http://127.0.0.1:8090/sessions/shift-1/sheets/sheet-0002/confirm
+curl -s -X POST http://127.0.0.1:8090/sessions/shift-1/sheets/sheet-0002/confirm
+
+# 7) 查询进度 / 当前时段与池存 / 在手班单 / 历史回执
+curl -s http://127.0.0.1:8090/sessions/shift-1
+curl -s http://127.0.0.1:8090/sessions/shift-1/reservations/R1
+curl -s http://127.0.0.1:8090/sessions/shift-1/sheets/held
+curl -s http://127.0.0.1:8090/sessions/shift-1/receipts/sheet-0002
+```
+
+带断言、覆盖“零供给时段靠池存、在手班单接单、取消守卫、撤回失效、
+重启续办、并发幂等确认”的可运行验证示例：
+
+```bash
+python3 scripts/demo_dispatch.py        # 退出码 0 表示全部断言通过
+python3 -m unittest tests.test_dispatch tests.test_dispatch_http -v
+```
+
 ## 代码结构
 
 ```
@@ -238,11 +423,14 @@ irrigation/
   network.py        有向管网登记校验、Dinic 最大流、开通管路可达性
   planner.py        信念态 AND-OR 搜索：带读位分支的完整切换方案
   maintenance.py    检修状态机：登记、需求受理、方案执行、许可、JSON 持久化
-  web.py            http.server 路由（结算端、模拟器、检修端）
-  app.py            命令行入口（--maintenance-state 指定检修状态文件）
+  dispatch.py       配水班次：开班校验、时间扩展整数流 planner、班单/回执
+                    状态机、在手班单接单口径、取消守卫、JSON 持久化
+  web.py            http.server 路由（结算端、模拟器、检修端、配水班次）
+  app.py            命令行入口（--maintenance-state / --dispatch-state）
 scripts/demo.py             结算题面例子的一步一步演示
 scripts/demo_maintenance.py 检修隔离的可复跑端到端演示
-tests/                      65 个端到端、穷举比对与重启恢复测试
+scripts/demo_dispatch.py    配水班次的可复跑、带断言 HTTP 端到端验证
+tests/                      85 个端到端、穷举比对、重启恢复、并发与配水测试
 ```
 
 ## 已知边界
@@ -253,5 +441,11 @@ tests/                      65 个端到端、穷举比对与重启恢复测试
 * 检修规划器在极端实例上若触达搜索安全预算（20 万信念节点），返回
   `search_budget_exhausted` 而不是猜测；题目规模（16 套阀位、深度 ≤ 9）下正常实例
   远低于该预算。
-* 持久化只覆盖检修侧：估算/结算仍是试验规模的内存账本；不做鉴权、多副本协调。
-  检修状态文件为单进程原子写，不支持两个进程同时写同一文件。
+* 持久化覆盖检修侧与配水班次侧：估算/结算仍是试验规模的内存账本；不做鉴权、多副本协调。
+  检修状态文件与配水状态文件均为单进程原子写，不支持两个进程同时写同一文件。
+* 配水班次只复用站点的**拓扑**（节点/水源/管路 id 与端点）；检修阀门的开闭与
+  不确定阀位不进入配水模型，时段内管路不可用通过开班登记的零容量表达。
+  开班后的时段容量、池容与预约窗口不可修改；要改排程请撤回未执行班单后重新领取。
+* 配水 planner 是纯网络流（时间扩展 + 下界环流），规模上限 16 时段 × 24 节点 ×
+  48 管路 × 40 预约，单次求解为毫秒级；若整数复核意外失败会按 `no_feasible_sheet`
+  拒绝出单而不是交付未经验证的数额。

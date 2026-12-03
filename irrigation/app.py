@@ -33,6 +33,10 @@ def main(argv=None):
     parser.add_argument("--maintenance-state", default=None,
                         help="JSON file persisting valve/maintenance state so "
                              "the service can resume after a restart")
+    parser.add_argument("--dispatch-state", default=None,
+                        help="JSON file persisting irrigation shift sessions "
+                             "(sheets, deliveries, receipts) so dispatch work "
+                             "can resume after a restart")
     args = parser.parse_args(argv)
 
     stop = threading.Event()
@@ -57,7 +61,8 @@ def main(argv=None):
             gateway = LocalGateway(sim_server.sim)
         service_server = ServiceServer(
             gateway, args.service_host, args.service_port,
-            maintenance_state_path=args.maintenance_state).start()
+            maintenance_state_path=args.maintenance_state,
+            dispatch_state_path=args.dispatch_state).start()
         servers.append(service_server)
         print("settlement service: %s" % service_server.base_url)
 

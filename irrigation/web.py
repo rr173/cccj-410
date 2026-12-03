@@ -43,15 +43,46 @@ POST /networks/<nid>/plan/advance
 GET  /networks/<nid>/permit     the issued maintenance permit, if held
 POST /networks/<nid>/permit/return
                                 hand the permit back before any new switching
+
+Dispatch shift endpoints (same service, sessions over a registered network)
+--------------------------------------------------------------------------
+POST /sessions                  open a shift session (period caps, reservoirs)
+GET  /sessions                 list sessions (?network_id= filters)
+GET  /sessions/<sid>           full state: periods, stocks, reservations,
+                                held sheet, sheets and receipts
+POST /sessions/<sid>/reservations
+                                confirm a booking (feasibility-checked)
+GET  /sessions/<sid>/reservations/<rid>
+                                delivery progress and delivery log
+POST /sessions/<sid>/reservations/<rid>/cancel
+                                cancel the undelivered remainder (DELETE alias)
+POST /sessions/<sid>/sheets/claim
+                                claim the next period's fixed sheet
+GET  /sessions/<sid>/sheets/held
+                                the currently held sheet
+GET  /sessions/<sid>/sheets/<sheet_id>
+                                one sheet record
+POST /sessions/<sid>/sheets/<sheet_id>/confirm
+                                execute; repeats return the original receipt
+POST /sessions/<sid>/sheets/<sheet_id>/withdraw
+                                withdraw an unexecuted sheet (DELETE alias)
+GET  /sessions/<sid>/receipts
+GET  /sessions/<sid>/receipts/<sheet_id>
+                                executed receipts, queryable by sheet id
+
+The prefixes /shifts, /dispatch and /dispatch-sessions are aliases for
+/sessions, and POST/GET /networks/<nid>/dispatch-sessions scope a session to
+that registered site.
 """
 
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .payment_sim import KNOWN, PaymentError, PaymentSimulator
 from .maintenance import MaintenanceService
+from .dispatch import SESSION_PREFIXES, DispatchService
 from .network import MAX_READS, MAX_SWITCHES
 from .service import ServiceError, SettlementService
 
@@ -88,6 +119,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._dispatch("POST")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
 
     def _dispatch(self, method):
         try:
@@ -159,7 +193,79 @@ def make_simulator_router(sim):
 
 
 # ----------------------------------------------------------------- service
-def make_service_router(svc, maintenance=None):
+def _dispatch_route(dispatch, method, parts, payload, query=None):
+    """Route the /sessions (and alias prefixes) dispatch surface."""
+    query = query or {}
+    # parts[0] is already canonicalised to "sessions".
+    if len(parts) == 1:
+        if method == "POST":
+            return 201, dispatch.open_session(payload)
+        if method == "GET":
+            network_id = query.get("network_id", [None])[0]
+            return 200, dispatch.list_sessions(network_id=network_id)
+        raise KeyError("path")
+
+    sid = parts[1]
+    rest = parts[2:]
+
+    if not rest:
+        if method == "GET":
+            return 200, dispatch.session_snapshot(sid)
+        raise KeyError("path")
+
+    # /sessions/<sid>/reservations[...]
+    if rest[0] in ("reservations", "reservation", "bookings"):
+        rest = ["reservations"] + rest[1:]
+        if len(rest) == 1 and method == "POST":
+            out = dispatch.add_reservation(sid, payload)
+            return 201, out
+        if len(rest) == 2 and method == "GET":
+            return 200, dispatch.reservation_state(sid, rest[1])
+        if len(rest) == 2 and method == "DELETE":
+            return 200, dispatch.cancel_reservation(sid, rest[1])
+        if len(rest) == 3 and rest[2] == "cancel" and method == "POST":
+            return 200, dispatch.cancel_reservation(sid, rest[1])
+        raise KeyError("path")
+
+    # /sessions/<sid>/sheets/...  (also accepts the singular "sheet")
+    if rest[0] in ("sheets", "sheet", "shift-sheets", "shift-sheet"):
+        rest = ["sheets"] + rest[1:]
+        if len(rest) == 1 and method == "POST":
+            claimed = dispatch.claim_sheet(sid)
+            sheet = claimed["sheet"]
+            return 201, {**sheet, "sheet": sheet, "session": claimed["session"]}
+        if len(rest) == 2 and rest[1] in ("claim",) and method == "POST":
+            claimed = dispatch.claim_sheet(sid)
+            sheet = claimed["sheet"]
+            return 201, {**sheet, "sheet": sheet, "session": claimed["session"]}
+        if len(rest) == 2 and rest[1] == "held" and method == "GET":
+            return 200, dispatch.held_sheet(sid)
+        if len(rest) == 2 and method == "GET":
+            return 200, dispatch.get_sheet(sid, rest[1])
+        if len(rest) == 2 and method == "DELETE":
+            return 200, dispatch.withdraw_sheet(sid, rest[1])
+        if len(rest) == 3 and rest[2] == "confirm" and method == "POST":
+            out = dispatch.confirm_sheet(sid, rest[1])
+            receipt = out["receipt"]
+            return 200, {**receipt, "receipt": receipt,
+                         "idempotent": out["idempotent"],
+                         "sheet": out["sheet"], "session": out["session"]}
+        if len(rest) == 3 and rest[2] == "withdraw" and method == "POST":
+            return 200, dispatch.withdraw_sheet(sid, rest[1])
+        raise KeyError("path")
+
+    # /sessions/<sid>/receipts[...]
+    if rest[0] in ("receipts", "receipt"):
+        if len(rest) == 1 and method == "GET":
+            return 200, dispatch.list_receipts(sid)
+        if len(rest) == 2 and method == "GET":
+            return 200, dispatch.get_receipt(sid, rest[1])
+        raise KeyError("path")
+
+    raise KeyError("path")
+
+
+def make_service_router(svc, maintenance=None, dispatch=None):
     def router(method, raw_path, payload):
         path = unquote(urlparse(raw_path).path)
         parts = [p for p in path.split("/") if p]
@@ -203,6 +309,22 @@ def make_service_router(svc, maintenance=None):
                     return 200, maintenance.get_permit(nid)
                 if method == "POST" and rest == ["permit", "return"]:
                     return 200, maintenance.return_permit(nid)
+                # Dispatch sessions opened against this registered site.
+                if dispatch is not None and rest in (["dispatch-sessions"],
+                                                     ["shifts"]):
+                    if method == "POST":
+                        body = dict(payload)
+                        body["network_id"] = nid
+                        return 201, dispatch.open_session(body)
+                    if method == "GET":
+                        return 200, dispatch.list_sessions(network_id=nid)
+
+        # --------------------------------------------- dispatch shift sheets
+        if dispatch is not None and parts and parts[0] in SESSION_PREFIXES:
+            # Canonicalise the documented prefixes (/shifts, /dispatch, ...).
+            query = parse_qs(urlparse(raw_path).query)
+            parts = ["sessions"] + parts[1:]
+            return _dispatch_route(dispatch, method, parts, payload, query)
 
         if len(parts) >= 2 and parts[0] == "windows":
             wid = parts[1]
@@ -250,12 +372,16 @@ class SimulatorServer:
 
 class ServiceServer:
     def __init__(self, gateway, host="127.0.0.1", port=8090,
-                 maintenance_state_path=None, maintenance_seed=None):
+                 maintenance_state_path=None, maintenance_seed=None,
+                 dispatch_state_path=None):
         self.svc = SettlementService(gateway)
         self.maintenance = MaintenanceService(
             state_path=maintenance_state_path, seed=maintenance_seed)
+        self.dispatch = DispatchService(
+            maintenance=self.maintenance, state_path=dispatch_state_path)
         self._server = _make_server(
-            make_service_router(self.svc, self.maintenance), host, port)
+            make_service_router(self.svc, self.maintenance, self.dispatch),
+            host, port)
         self._thread = None
         self.host, self.port = self._server.server_address[:2]
 
