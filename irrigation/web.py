@@ -26,6 +26,23 @@ POST /windows/<wid>/bills       {"group": [...]} request a bill
 GET  /windows/<wid>/groups/<g>  one group (g is comma-separated plot ids)
 POST /reconcile                 push retryable groups
 POST /poll                      fetch payment statuses from the payment end
+
+Maintenance endpoints (same service, simulated pipe network)
+-------------------------------------------------------------
+POST /networks                  register a directed network, valves and the
+                                complete set of possible valve configurations
+GET  /networks                  list registered networks
+GET  /networks/<nid>            network state, belief, plan and permit
+POST /networks/<nid>/demands    replace minimum demands (accepted only when
+                                every possible configuration still supplies)
+POST /networks/<nid>/plans      {"target", "switch_budget", "read_budget"}
+GET  /networks/<nid>/plan       the active/last plan with its full step tree
+POST /networks/<nid>/plan/advance
+                                execute one plan step; reads are answered by
+                                the simulator, retries are idempotent
+GET  /networks/<nid>/permit     the issued maintenance permit, if held
+POST /networks/<nid>/permit/return
+                                hand the permit back before any new switching
 """
 
 import json
@@ -34,6 +51,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
 from .payment_sim import KNOWN, PaymentError, PaymentSimulator
+from .maintenance import MaintenanceService
+from .network import MAX_READS, MAX_SWITCHES
 from .service import ServiceError, SettlementService
 
 
@@ -140,7 +159,7 @@ def make_simulator_router(sim):
 
 
 # ----------------------------------------------------------------- service
-def make_service_router(svc):
+def make_service_router(svc, maintenance=None):
     def router(method, raw_path, payload):
         path = unquote(urlparse(raw_path).path)
         parts = [p for p in path.split("/") if p]
@@ -154,6 +173,36 @@ def make_service_router(svc):
             return 200, svc.reconcile(payload.get("window"))
         if method == "POST" and parts == ["poll"]:
             return 200, svc.poll(payload.get("window"))
+
+        # --------------------------------------- maintenance / valve workflow
+        if maintenance is not None:
+            if method == "POST" and parts == ["networks"]:
+                return 201, maintenance.register_network(payload)
+            if method == "GET" and parts == ["networks"]:
+                return 200, {"networks": maintenance.list_networks()}
+            if len(parts) >= 2 and parts[0] == "networks":
+                nid = parts[1]
+                rest = parts[2:]
+                if method == "GET" and not rest:
+                    return 200, maintenance.get_network(nid)
+                if method == "POST" and rest == ["demands"]:
+                    return 200, maintenance.change_demands(
+                        nid, payload.get("demands", []))
+                if method == "POST" and rest == ["plans"]:
+                    return 201, maintenance.create_plan(
+                        nid, payload["target"],
+                        payload.get("switch_budget", MAX_SWITCHES),
+                        payload.get("read_budget", MAX_READS))
+                if method == "GET" and rest == ["plan"]:
+                    return 200, maintenance.get_plan(nid)
+                if method == "POST" and rest == ["plan", "advance"]:
+                    return 200, maintenance.advance(
+                        nid, payload["step"],
+                        payload.get("idempotency_key"))
+                if method == "GET" and rest == ["permit"]:
+                    return 200, maintenance.get_permit(nid)
+                if method == "POST" and rest == ["permit", "return"]:
+                    return 200, maintenance.return_permit(nid)
 
         if len(parts) >= 2 and parts[0] == "windows":
             wid = parts[1]
@@ -200,9 +249,13 @@ class SimulatorServer:
 
 
 class ServiceServer:
-    def __init__(self, gateway, host="127.0.0.1", port=8090):
+    def __init__(self, gateway, host="127.0.0.1", port=8090,
+                 maintenance_state_path=None, maintenance_seed=None):
         self.svc = SettlementService(gateway)
-        self._server = _make_server(make_service_router(self.svc), host, port)
+        self.maintenance = MaintenanceService(
+            state_path=maintenance_state_path, seed=maintenance_seed)
+        self._server = _make_server(
+            make_service_router(self.svc, self.maintenance), host, port)
         self._thread = None
         self.host, self.port = self._server.server_address[:2]
 

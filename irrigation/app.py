@@ -30,6 +30,9 @@ def main(argv=None):
     parser.add_argument("--service-port", type=int, default=8090)
     parser.add_argument("--payment-url", default=None,
                         help="simulator base URL when running --service-only")
+    parser.add_argument("--maintenance-state", default=None,
+                        help="JSON file persisting valve/maintenance state so "
+                             "the service can resume after a restart")
     args = parser.parse_args(argv)
 
     stop = threading.Event()
@@ -52,8 +55,9 @@ def main(argv=None):
             print("payments via: %s" % url)
         else:
             gateway = LocalGateway(sim_server.sim)
-        service_server = ServiceServer(gateway, args.service_host,
-                                       args.service_port).start()
+        service_server = ServiceServer(
+            gateway, args.service_host, args.service_port,
+            maintenance_state_path=args.maintenance_state).start()
         servers.append(service_server)
         print("settlement service: %s" % service_server.base_url)
 
