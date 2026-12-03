@@ -70,6 +70,32 @@ GET  /sessions/<sid>/receipts
 GET  /sessions/<sid>/receipts/<sheet_id>
                                 executed receipts, queryable by sheet id
 
+Cross-site tanker waybills (same service, separate truck simulator)
+-------------------------------------------------------------------
+POST /waybills                  {id, amount, source{session,reservoir},
+                                destination{session,reservoir}} -> admit; the
+                                water is withdrawn from the source pool now
+GET  /waybills                  list (?session= filters)
+GET  /waybills/<wid>            both ends, amount, transport and receive state
+POST /waybills/<wid>/pickup     ask the truck end to load and confirm it
+POST /waybills/<wid>/deliver    truck end says it reached the destination
+POST /waybills/<wid>/return     truck end says it came back to the source
+POST /waybills/<wid>/receive    book an arrived batch into the destination pool
+POST /waybills/<wid>/receive-return
+                                book a returned batch back into the source pool
+POST /waybills/sync             read the truck end's recorded state, no motion
+
+Truck simulator endpoints (separate process, default 127.0.0.1:8092)
+--------------------------------------------------------------------
+POST /transfers/pickup          {"id","amount","source","destination"}
+POST /transfers/<id>/deliver    confirm arrival at the destination
+POST /transfers/<id>/return     confirm return to the source
+GET  /transfers/<id>            recorded physical state
+GET  /transfers                 all records
+POST /sim/schedule              {"operation":"pickup"|"deliver"|"return"}: the
+                                next matching call applies but answers "lost"
+GET  /sim/state                 loss queue and all records
+
 The prefixes /shifts, /dispatch and /dispatch-sessions are aliases for
 /sessions, and POST/GET /networks/<nid>/dispatch-sessions scope a session to
 that registered site.
@@ -85,6 +111,7 @@ from .maintenance import MaintenanceService
 from .dispatch import SESSION_PREFIXES, DispatchService
 from .network import MAX_READS, MAX_SWITCHES
 from .service import ServiceError, SettlementService
+from .transfer_sim import ResponseLost
 
 
 def _read_json(handler):
@@ -192,7 +219,74 @@ def make_simulator_router(sim):
     return router
 
 
+# ---------------------------------------------------------- truck simulator
+def make_transfer_simulator_router(sim):
+    from .transfer_sim import TransferError
+
+    def router(method, raw_path, payload):
+        path = unquote(urlparse(raw_path).path)
+        parts = [p for p in path.split("/") if p]
+        try:
+            if method == "POST" and parts == ["transfers", "pickup"]:
+                return 201, sim.pickup(payload)
+            if method == "GET" and parts == ["transfers"]:
+                return 200, {"transfers": sim.all_transfers()}
+            if method == "POST" and parts == ["sim", "schedule"]:
+                sim.schedule_loss(payload.get("operation"))
+                return 200, {"scheduled_loss": payload.get("operation")}
+            if method == "GET" and parts == ["sim", "state"]:
+                return 200, sim.state()
+            if len(parts) == 2 and parts[0] == "transfers" and method == "GET":
+                return 200, sim.get(parts[1])
+            if len(parts) == 3 and parts[0] == "transfers" and method == "POST":
+                if parts[2] == "deliver":
+                    return 200, sim.deliver(parts[1])
+                if parts[2] in ("return", "return-to-source"):
+                    return 200, sim.return_to_source(parts[1])
+            raise KeyError("path")
+        except TransferError as exc:
+            raise ServiceError(exc.status, exc.code, exc.message, exc.details)
+        except ResponseLost as exc:
+            # Applied on the truck end, but the caller must not hear back.
+            raise ServiceError(504, "response_lost", str(exc))
+    return router
+
+
 # ----------------------------------------------------------------- service
+def _waybill_route(waybills, method, parts, payload, query=None):
+    if waybills is None:
+        raise KeyError("path")
+    query = query or {}
+
+    if parts == ["waybills"]:
+        if method == "POST":
+            return 201, waybills.create(payload)
+        if method == "GET":
+            session = query.get("session", [None])[0]
+            return 200, waybills.list(session=session)
+        raise KeyError("path")
+
+    if parts == ["waybills", "sync"] and method == "POST":
+        return 200, waybills.sync(payload.get("id"))
+
+    if len(parts) >= 2 and parts[0] == "waybills":
+        wid = parts[1]
+        rest = parts[2:]
+        if method == "GET" and not rest:
+            return 200, waybills.get(wid)
+        if method == "POST" and rest == ["pickup"]:
+            return 200, waybills.pickup(wid)
+        if method == "POST" and rest == ["deliver"]:
+            return 200, waybills.deliver(wid)
+        if method == "POST" and rest in (["return"], ["return-to-source"]):
+            return 200, waybills.return_to_source(wid)
+        if method == "POST" and rest == ["receive"]:
+            return 200, waybills.receive(wid)
+        if method == "POST" and rest == ["receive-return"]:
+            return 200, waybills.receive_return(wid)
+    raise KeyError("path")
+
+
 def _dispatch_route(dispatch, method, parts, payload, query=None):
     """Route the /sessions (and alias prefixes) dispatch surface."""
     query = query or {}
@@ -265,10 +359,11 @@ def _dispatch_route(dispatch, method, parts, payload, query=None):
     raise KeyError("path")
 
 
-def make_service_router(svc, maintenance=None, dispatch=None):
+def make_service_router(svc, maintenance=None, dispatch=None, waybills=None):
     def router(method, raw_path, payload):
         path = unquote(urlparse(raw_path).path)
         parts = [p for p in path.split("/") if p]
+        query = parse_qs(urlparse(raw_path).query)
 
         if method == "POST" and parts == ["windows"]:
             return 201, svc.create_window(payload["id"], payload["plots"],
@@ -322,9 +417,12 @@ def make_service_router(svc, maintenance=None, dispatch=None):
         # --------------------------------------------- dispatch shift sheets
         if dispatch is not None and parts and parts[0] in SESSION_PREFIXES:
             # Canonicalise the documented prefixes (/shifts, /dispatch, ...).
-            query = parse_qs(urlparse(raw_path).query)
             parts = ["sessions"] + parts[1:]
             return _dispatch_route(dispatch, method, parts, payload, query)
+
+        # --------------------------------------------- cross-site waybills
+        if waybills is not None and parts and parts[0] == "waybills":
+            return _waybill_route(waybills, method, parts, payload, query)
 
         if len(parts) >= 2 and parts[0] == "windows":
             wid = parts[1]
@@ -370,17 +468,47 @@ class SimulatorServer:
         return "http://%s:%d" % (self.host, self.port)
 
 
+class TransferSimulatorServer:
+    """The separate tanker simulator (own port, own state file)."""
+
+    def __init__(self, host="127.0.0.1", port=8092, state_path=None):
+        from .transfer_sim import TransferSimulator
+        self.sim = TransferSimulator(state_path=state_path)
+        self._server = _make_server(
+            make_transfer_simulator_router(self.sim), host, port)
+        self._thread = None
+        self.host, self.port = self._server.server_address[:2]
+
+    def start(self):
+        self._thread = threading.Thread(target=self._server.serve_forever,
+                                        name="tanker-simulator", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+    @property
+    def base_url(self):
+        return "http://%s:%d" % (self.host, self.port)
+
+
 class ServiceServer:
     def __init__(self, gateway, host="127.0.0.1", port=8090,
                  maintenance_state_path=None, maintenance_seed=None,
-                 dispatch_state_path=None):
+                 dispatch_state_path=None, transfer_gateway=None):
+        from .waybills import TransferWaybillService
         self.svc = SettlementService(gateway)
         self.maintenance = MaintenanceService(
             state_path=maintenance_state_path, seed=maintenance_seed)
         self.dispatch = DispatchService(
             maintenance=self.maintenance, state_path=dispatch_state_path)
+        self.waybills = TransferWaybillService(self.dispatch,
+                                                transfer_gateway)
         self._server = _make_server(
-            make_service_router(self.svc, self.maintenance, self.dispatch),
+            make_service_router(self.svc, self.maintenance, self.dispatch,
+                                self.waybills),
             host, port)
         self._thread = None
         self.host, self.port = self._server.server_address[:2]

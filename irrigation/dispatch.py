@@ -1099,7 +1099,11 @@ class DispatchService:
 
     # --------------------------------------------------------- persistence
     def _serialize(self):
-        return {"version": 1, "sessions": self.sessions}
+        blob = {"version": 1, "sessions": self.sessions}
+        section = getattr(self, "waybill_section", None)
+        if section is not None:
+            blob["waybills_section"] = section()
+        return blob
 
     def _save(self):
         if self.state_path is None:

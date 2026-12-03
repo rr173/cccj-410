@@ -10,6 +10,10 @@
    逐时段水源/管路容量与最多 2 座蓄水池；提前受理最多 40 笔浇灌预约，
    逐班生成可执行、且为剩余预约留好后续安排的配水单，操作员领取、撤回、
    按编号确认执行；确认才记实际交付与池存并推进时段，全程落盘可重启续办。
+4. 跨站运单：两个公园的管网互不相通，缺水时用**模拟运水车**调拨。值班员在
+   一个配水会话的蓄水池装车，送到另一站点的配水会话，或在运输失败后退回原池。
+   运单独立于两端会话记账；受理即把水从来源池划给运单，明确运抵/退回并收货
+   之前两端都不能动用。运车模拟器是**可单独启动、单独重启**的独立服务。
 
 运行环境：**Python 3.11，仅标准库**（自带二阶段单纯形求解器、LP 分支定界、
 Dinic 最大流与信念态搜索，没有第三方依赖）。
@@ -17,13 +21,15 @@ Dinic 最大流与信念态搜索，没有第三方依赖）。
 ## 快速开始
 
 ```bash
-# 同时启动付款端模拟器（:8091）和服务（:8090），检修与配水状态分别落盘
+# 不加 --service-only 时付款端在进程内，运车端仍单独监听 :8092 并可单独重启
 python3 -m irrigation.app --maintenance-state data/maintenance.json \
-    --dispatch-state data/dispatch.json
+    --dispatch-state data/dispatch.json --tanker-state data/tanker.json
 
-# 或分开运行：服务通过 HTTP 网关访问模拟付款端
+# 三个进程各自独立：服务通过 HTTP 网关访问两个模拟端
 python3 -m irrigation.app --sim-only
+python3 -m irrigation.app --tanker-only --tanker-state data/tanker.json
 python3 -m irrigation.app --service-only --payment-url http://127.0.0.1:8091 \
+    --tanker-url http://127.0.0.1:8092 \
     --maintenance-state data/maintenance.json \
     --dispatch-state data/dispatch.json
 
@@ -36,8 +42,11 @@ python3 scripts/demo_maintenance.py
 # 配水班次端到端验证（受理、班单四清单、接单/取消守卫、撤回、幂等回执、重启）
 python3 scripts/demo_dispatch.py
 
-# 测试（85 个：结算 31 （服务 27 + HTTP 4） + 检修 35 （服务 31 + HTTP 4）
-#         + 配水 19 （服务 15 + HTTP 4））
+# 跨站运单端到端验证（装车、丢响应、两端独立重启、最终收货/退回）
+python3 scripts/demo_waybill.py
+
+# 测试（114 个：结算 31 + 检修 35 + 配水 19 + 跨站运单 29
+#         （服务 20 + HTTP 6，其中丢失响应/重启/并发各有用例））
 python3 -m unittest discover -s tests -v
 ```
 
@@ -412,6 +421,146 @@ python3 scripts/demo_dispatch.py        # 退出码 0 表示全部断言通过
 python3 -m unittest tests.test_dispatch tests.test_dispatch_http -v
 ```
 
+## 跨站运单（模拟运水车）
+
+两个公园的管网互不相通。某站缺水时，值班员从**一个配水会话的蓄水池**装车，
+运到**另一站点的配水会话**；运输失败时可退回原池。两端都是模拟服务：本服务
+拥有配水会话与运单账本，`transfer_sim.py` 是另一个进程/端口/状态文件的运车
+模拟器。
+
+### 数据模型与生命周期
+
+| 概念 | 含义 |
+| --- | --- |
+| 运单 waybill | 编号、正整数水量、来源 `{session, reservoir}`、目的 `{session, reservoir}` |
+| 运车记录 | 模拟器按运单编号保存的物理状态：`loaded` / `delivered` / `returned` |
+
+运单状态机（服务侧）：
+
+```
+created --admit--> admitted --装车确认--> in_transit --运抵确认--> arrived_pending_receive --收货--> received
+                          \--退回确认--> returning --原池收货--> returned
+```
+
+* **受理即划账**：受理成功当场把水量从来源池库存减去，划给运单；只要运单还没
+  在收货池入账，这批水就不是任何池的库存，也不参与预约/班单求解。
+  “预计运抵”从不被当作库存——预约可行性、领班、收货守卫都只看真实池存。
+* **不自动派车**：受理只记账。值班员随后显式调用装车、运抵/退回；模拟器只保存
+  自己的物理记录，两端经 HTTP 交互。
+* **装车受理条件**（全部满足才扣水）：来源池属于该会话且库存 ≥ 水量；来源会话
+  **没有在手班单**；取走后用剩余池存从当前时段起仍能履行全部有效预约（复用
+  配水班次的整数后缀可行性求解）。
+* **幂等与冲突**：同编号 + 同水量 + 同两端 → 返回原运单（不再扣第二次水）；
+  同编号改水量/改端点 → `409 waybill_conflict`。
+* **响应丢失**：模拟器执行了动作但响应丢失时，服务把运单留在原状态并标记
+  `tanker_unknown`，**不补装、不退池**；值班员调用 `sync` 只读取模拟器已记录
+  的状态来对账。模拟器的每个动作都按运单编号幂等，重复请求永远不会装出第二车。
+* **收货是一次性入池**：只有明确运抵（`arrived_pending_receive`）才能入目的池，
+  明确返抵（`returning`）才能入来源池。收货池须有空余、该会话没有在手班单，
+  否则运单保持待收、水仍在车上；条件满足后用原编号重试。重复收货返回原结果
+  （`idempotent` + 原 `result`）。
+* **并发**：运单服务与配水服务共用同一把会话锁，受理/领班/确认/取消/收货都在
+  同一临界区内完成；HTTP 并发请求按某一串行顺序生效，结果与串行执行一致。
+* **持久化**：运单与运车记录分别原子写入配水状态文件（`waybills_section`）和
+  运车模拟器自己的文件。两端可各自重启；重复请求仍只处理原来那一批水。
+
+### 跨站运单 HTTP API（本服务，默认 `127.0.0.1:8090`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/waybills` | 受理运单：`{id, amount, source:{session,reservoir}, destination:{session,reservoir}}`；201 |
+| GET | `/waybills` | 列出运单（可按 `?session=` 过滤两端会话） |
+| GET | `/waybills/<wid>` | 按编号查两端、水量、运输状态、收货进度、流水与结果 |
+| POST | `/waybills/<wid>/pickup` | 请运车端装车并确认（`loaded`） |
+| POST | `/waybills/<wid>/deliver` | 运车端确认已到目的站（`arrived_pending_receive`） |
+| POST | `/waybills/<wid>/return` | 运车端确认已返抵来源站（`returning`） |
+| POST | `/waybills/<wid>/receive` | 把已运抵的整批水收入目的池（重复返回原结果） |
+| POST | `/waybills/<wid>/receive-return` | 把已返抵的整批水收回来源池 |
+| POST | `/waybills/sync` | 只读运车端记录做对账；`{"id" optional}` |
+
+### 运车模拟器 HTTP API（独立进程，默认 `127.0.0.1:8092`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/transfers/pickup` | 装车：`{id, amount, source, destination}`；幂等 |
+| POST | `/transfers/<id>/deliver` | 明确运抵目的站 |
+| POST | `/transfers/<id>/return` | 明确返抵来源站 |
+| GET | `/transfers/<id>` / `/transfers` | 查询物理记录 |
+| POST | `/sim/schedule` | `{"operation":"pickup"\|"deliver"\|"return"}`：下一次该动作照做但**返回丢失** |
+| GET | `/sim/state` | 丢失队列与全部运车记录 |
+
+错误码：`insufficient_stock`、`source_sheet_held`、`source_reservations_unservable`、
+`unknown_reservoir`、`waybill_conflict`、`waybill_not_in_transit`、`waybill_not_loadable`、
+`waybill_not_ready`、`insufficient_capacity`、`receive_sheet_held`、
+`waybill_finished`、`tanker_unreachable`(502)、`waybill_not_found`(404)。
+
+### 可复跑示例（curl）
+
+```bash
+# 三个进程：付款端、运车端、服务
+python3 -m irrigation.app --sim-only &
+python3 -m irrigation.app --tanker-only --tanker-state data/tanker.json &
+python3 -m irrigation.app --service-only --payment-url http://127.0.0.1:8091 \
+    --tanker-url http://127.0.0.1:8092 \
+    --maintenance-state data/maintenance.json --dispatch-state data/dispatch.json &
+
+# 两个站点（各自独立管网）与各自会话
+curl -s -X POST http://127.0.0.1:8090/networks -H 'Content-Type: application/json' -d '{
+  "id": "site-a", "nodes": ["S","X"], "sources": [{"id":"S","supply":10}],
+  "demands": [], "pipes": [{"id":"p0","from":"S","to":"X","capacity":10}],
+  "valves": [], "configurations": [{"id":"c1","positions":{}}]}'
+curl -s -X POST http://127.0.0.1:8090/networks -H 'Content-Type: application/json' -d '{
+  "id": "site-b", "nodes": ["S","X"], "sources": [{"id":"S","supply":6}],
+  "demands": [], "pipes": [{"id":"p0","from":"S","to":"X","capacity":6}],
+  "valves": [], "configurations": [{"id":"c1","positions":{}}]}'
+
+# A 池开班存水 12；B 池空着等水
+curl -s -X POST http://127.0.0.1:8090/sessions -H 'Content-Type: application/json' -d '{
+  "id":"A-shift","network_id":"site-a","periods":[1,2],
+  "source_caps":{"1":{"S":6},"2":{"S":6}},
+  "pipe_caps":{"1":{"p0":6},"2":{"p0":6}},
+  "reservoirs":[{"node":"X","capacity":20,"initial":12}]}'
+curl -s -X POST http://127.0.0.1:8090/sessions -H 'Content-Type: application/json' -d '{
+  "id":"B-shift","network_id":"site-b","periods":[1,2],
+  "source_caps":{"1":{"S":6},"2":{"S":6}},
+  "pipe_caps":{"1":{"p0":6},"2":{"p0":6}},
+  "reservoirs":[{"node":"X","capacity":12,"initial":0}]}'
+
+# 1) 受理运单：来源池 12 -> 7，B 池仍为 0（不自动派车）
+curl -s -X POST http://127.0.0.1:8090/waybills -H 'Content-Type: application/json' -d '{
+  "id":"WB-1","amount":5,
+  "source":{"session":"A-shift","reservoir":"X"},
+  "destination":{"session":"B-shift","reservoir":"X"}}'
+
+# 2) 装车 -> 明确运抵 -> 收货入 B 池（重复收货返回原结果）
+curl -s -X POST http://127.0.0.1:8090/waybills/WB-1/pickup
+curl -s -X POST http://127.0.0.1:8090/waybills/WB-1/deliver
+curl -s -X POST http://127.0.0.1:8090/waybills/WB-1/receive
+
+# 3) 复现“已取运却丢失响应”：让下一次装车的应答丢失，再请求装车
+curl -s -X POST http://127.0.0.1:8092/sim/schedule \
+  -H 'Content-Type: application/json' -d '{"operation":"pickup"}'
+curl -s -X POST http://127.0.0.1:8090/waybills -H 'Content-Type: application/json' -d '{
+  "id":"WB-2","amount":4,
+  "source":{"session":"A-shift","reservoir":"X"},
+  "destination":{"session":"B-shift","reservoir":"X"}}'
+curl -s -X POST http://127.0.0.1:8090/waybills/WB-2/pickup      # 502，状态未知
+curl -s http://127.0.0.1:8090/waybills/WB-2                     # admitted + tanker_unknown
+curl -s http://127.0.0.1:8092/transfers/WB-2                    # 运车端其实 loaded
+curl -s -X POST http://127.0.0.1:8090/waybills/sync              # 对账后 in_transit
+
+# 4) 查询：两端、水量、运输与收货进度
+curl -s http://127.0.0.1:8090/waybills/WB-1
+curl -s 'http://127.0.0.1:8090/waybills?session=B-shift'
+```
+
+带断言、覆盖装车、响应丢失、两端独立重启、最终收货/退回的可复跑脚本：
+
+```bash
+python3 scripts/demo_waybill.py         # 退出码 0 表示全部断言通过
+python3 -m unittest tests.test_waybills tests.test_waybills_http -v
+```
+
 ## 代码结构
 
 ```
@@ -425,12 +574,18 @@ irrigation/
   maintenance.py    检修状态机：登记、需求受理、方案执行、许可、JSON 持久化
   dispatch.py       配水班次：开班校验、时间扩展整数流 planner、班单/回执
                     状态机、在手班单接单口径、取消守卫、JSON 持久化
-  web.py            http.server 路由（结算端、模拟器、检修端、配水班次）
-  app.py            命令行入口（--maintenance-state / --dispatch-state）
+  transfer_sim.py   独立可重启的运车模拟器：按运单编号幂等的装车/运抵/返抵，
+                    可安排“动作成功但响应丢失”
+  waybills.py       跨站运单状态机：受理即划账、装车/运抵/返抵确认、
+                    待收守卫、一次性入池、对账、与配水共用锁和状态文件
+  web.py            http.server 路由（结算端、模拟器、检修端、配水班次、运单）
+  app.py            命令行入口（--maintenance-state / --dispatch-state /
+                    --tanker-only / --tanker-state / --tanker-url）
 scripts/demo.py             结算题面例子的一步一步演示
 scripts/demo_maintenance.py 检修隔离的可复跑端到端演示
 scripts/demo_dispatch.py    配水班次的可复跑、带断言 HTTP 端到端验证
-tests/                      85 个端到端、穷举比对、重启恢复、并发与配水测试
+scripts/demo_waybill.py     跨站运单的可复跑、带断言 HTTP 端到端验证
+tests/                      114 个端到端、穷举比对、重启恢复、并发、配水与运单测试
 ```
 
 ## 已知边界
@@ -441,8 +596,12 @@ tests/                      85 个端到端、穷举比对、重启恢复、并�
 * 检修规划器在极端实例上若触达搜索安全预算（20 万信念节点），返回
   `search_budget_exhausted` 而不是猜测；题目规模（16 套阀位、深度 ≤ 9）下正常实例
   远低于该预算。
-* 持久化覆盖检修侧与配水班次侧：估算/结算仍是试验规模的内存账本；不做鉴权、多副本协调。
-  检修状态文件与配水状态文件均为单进程原子写，不支持两个进程同时写同一文件。
+* 持久化覆盖检修侧、配水班次侧与运单/运车侧：估算/结算仍是试验规模的内存账本；不做鉴权、
+  多副本协调。检修状态文件、配水状态文件与运车状态文件均为单进程原子写，不支持两个进程
+  同时写同一文件。
+* 运单的“受理即划账”意味着来源池库存立即下降；在手班单、预约与收货守卫都只看真实池存，
+  在运水车明确运抵/退回并完成收货前，这批水不参与任何配水求解。模拟器不可达或取运结果
+  未知时，运单保持原状态且水不回到池中；需要值班员显式 `sync` 或重试同一动作来对账。
 * 配水班次只复用站点的**拓扑**（节点/水源/管路 id 与端点）；检修阀门的开闭与
   不确定阀位不进入配水模型，时段内管路不可用通过开班登记的零容量表达。
   开班后的时段容量、池容与预约窗口不可修改；要改排程请撤回未执行班单后重新领取。
